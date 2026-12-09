@@ -82,6 +82,8 @@ Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序�
 | `check`：烧完一条命令判死活（PASS/FAIL + 在哪 + 堆/占用） | 烧完自己盯着看现象，或者手动 halt 看在哪 |
 | `profile`：采样几秒，回答「CPU 时间花在哪个函数」 | 有性能分析器，但要配置、要人看结果 |
 | `why`：崩了直接给故障地址、从哪个函数跳过去、**哪一行**、硬件原因 | 停在 HardFault_Handler，自己从栈里刨 R14/PC，再对着汇编找行 |
+| `reset_reason` / `pin` / `clock`：复位原因、引脚状态、实际主频，都是人话 | 开寄存器窗口，对着参考手册一位一位解 |
+| `build`：编译并把错误变成「文件:行 编号 内容」 | 错误混在几百行日志里 |
 | `snap` + `diff`：两次内存快照对比，指出哪个变量变了 | 没有这个动作，只能一个个变量盯着看 |
 
 因为它们都是**命令**，所以能串起来：烧录 → 等 → 判定 → 崩了查现场 → 抓快照 → 再烧。
@@ -95,6 +97,11 @@ Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序�
 | 它现在跑到哪了 | `python probe.py where -p 工程目录` |
 | **烧完到底成没成（一句话）** | `python probe.py check --flash -p 工程目录` |
 | **CPU 时间花在哪个函数** | `python probe.py profile --seconds 10 -p 工程目录` |
+| **上次为什么重启** | `python probe.py reset_reason -p 工程目录` |
+| **这个引脚现在什么状态** | `python probe.py pin PA12 -p 工程目录` |
+| **实际主频多少** | `python probe.py clock -p 工程目录` |
+| **编译，并把错误列出来** | `python probe.py build -p 工程目录` |
+| **选项字节 / 读保护** | `python probe.py ob -p 工程目录` |
 | 崩了的话，查为什么崩 | `python probe.py why -p 工程目录` |
 | Flash / RAM 用了多少 | `python probe.py size -p 工程目录` |
 | FreeRTOS 堆还剩多少、碎不碎 | `python probe.py heap -p 工程目录` |

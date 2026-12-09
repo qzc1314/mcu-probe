@@ -423,6 +423,7 @@ class Probe:
     def __init__(self, cli: Path, sn: str | None = None):
         self.cli = str(cli)
         self.conn = ["-c", f"SN={sn}", "SWD", "HOTPLUG"] if sn else ["-c", "SWD", "HOTPLUG"]
+        self._family: str | None = None
 
     def _run(self, args: list[str], timeout: int = 25) -> str:
         cmd = [self.cli] + self.conn + args
@@ -447,6 +448,13 @@ class Probe:
 
     def probes(self) -> str:
         return self._run(["-List"])
+
+    def family(self) -> str:
+        if self._family is None:
+            out = self._run(["-TVolt"])
+            match = re.search(r"Device family: (.+)", out)
+            self._family = match.group(1).strip() if match else "未知芯片"
+        return self._family
 
     def regs(self) -> dict:
         out = self._body(self._run(["-CoreReg"]))
@@ -999,6 +1007,254 @@ def cmd_diff(image: ImageMap, cli_path, args) -> dict:
 
 
 # --------------------------------------------------------------------------
+# 芯片寄存器：STM32F1（别的系列以后再加）
+# --------------------------------------------------------------------------
+
+CHIP_F1 = {
+    "rcc": 0x40021000,
+    "gpio": {"A": 0x40010800, "B": 0x40010C00, "C": 0x40011000,
+             "D": 0x40011400, "E": 0x40011800, "F": 0x40011C00, "G": 0x40012000},
+}
+
+RESET_FLAGS = [
+    (1 << 31, "低功耗模式唤醒复位"),
+    (1 << 30, "窗口看门狗复位"),
+    (1 << 29, "独立看门狗复位"),
+    (1 << 28, "软件复位"),
+    (1 << 27, "上电 / 掉电复位"),
+    (1 << 26, "复位脚被拉低"),
+]
+
+GPIO_MODE = {0: "输入", 1: "10MHz", 2: "2MHz", 3: "50MHz"}
+GPIO_CNF_IN = {0: "模拟输入", 1: "浮空输入", 2: "上拉/下拉输入"}
+GPIO_CNF_OUT = {0: "推挽", 1: "开漏", 2: "复用推挽", 3: "复用开漏"}
+
+PLLMUL = {0b0000: 2, 0b0001: 3, 0b0010: 4, 0b0011: 5, 0b0100: 6, 0b0101: 7, 0b0110: 8,
+          0b0111: 9, 0b1000: 10, 0b1001: 11, 0b1010: 12, 0b1011: 13, 0b1100: 14,
+          0b1101: 15, 0b1110: 16, 0b1111: 16}
+HPRE = {i: 1 for i in range(8)} | {8: 2, 9: 4, 10: 8, 11: 16, 12: 64, 13: 128, 14: 256, 15: 512}
+PPRE = {0: 1, 1: 1, 2: 1, 3: 1, 4: 2, 5: 4, 6: 8, 7: 16}
+
+
+def chip_f1(probe: "Probe") -> dict:
+    family = probe.family()
+    if "STM32F1" not in family:
+        raise ProbeError(f"这个功能目前只认 STM32F1，你这块是 {family}")
+    return CHIP_F1
+
+
+def cmd_reset_reason(image: ImageMap, cli_path, args) -> dict:
+    probe = Probe(cli_path, args.sn)
+    chip = chip_f1(probe)
+    csr = probe.read_words(chip["rcc"] + 0x24, 1)[0]
+    reasons = [text for bit, text in RESET_FLAGS if csr & bit]
+    return {
+        "csr": hx(csr),
+        "reasons": reasons,
+        "note": "这些标志会一直留着，直到软件清掉（写 RMVF）" if reasons else "没有记录到任何复位标志",
+    }
+
+
+def cmd_pin(image: ImageMap, cli_path, args) -> dict:
+    probe = Probe(cli_path, args.sn)
+    chip = chip_f1(probe)
+    match = re.fullmatch(r"P?([A-G])0*(\d{1,2})", args.pin.strip().upper())
+    if not match:
+        raise ProbeError("引脚写成 PA12 这种形式")
+    port, number = match.group(1), int(match.group(2))
+    if number > 15:
+        raise ProbeError("引脚号只有 0-15")
+    base = chip["gpio"].get(port)
+    if base is None:
+        raise ProbeError(f"没有 {port} 口")
+    crl, crh, idr, odr = probe.read_words(base, 4)
+    if number < 8:
+        nibble = (crl >> (number * 4)) & 0xF
+    else:
+        nibble = (crh >> ((number - 8) * 4)) & 0xF
+    mode_bits, cnf_bits = nibble & 0x3, (nibble >> 2) & 0x3
+    if mode_bits == 0:
+        config = GPIO_CNF_IN[cnf_bits]
+    else:
+        config = f"{GPIO_CNF_OUT[cnf_bits]}输出 {GPIO_MODE[mode_bits]}"
+    return {
+        "pin": f"P{port}{number}",
+        "config": config,
+        "level": "高" if (odr >> number) & 1 else "低",
+        "idr_level": "高" if (idr >> number) & 1 else "低",
+        "nibble": f"0x{nibble:X}",
+        "registers": {"CRL": hx(crl), "CRH": hx(crh), "IDR": hx(idr), "ODR": hx(odr)},
+    }
+
+
+def cmd_clock(image: ImageMap, cli_path, args) -> dict:
+    probe = Probe(cli_path, args.sn)
+    chip = chip_f1(probe)
+    cfgr = probe.read_words(chip["rcc"] + 0x04, 1)[0]
+    cr = probe.read_words(chip["rcc"], 1)[0]
+
+    source = ["HSI", "HSE", "PLL", "保留"][cfgr & 0x3]
+    hse_on = bool(cr & (1 << 16))
+    hse_value = args.hse
+
+    if source == "PLL":
+        pll_src = "HSE" if cfgr & (1 << 16) else "HSI/2"
+        base = hse_value if cfgr & (1 << 16) else 4.0
+        if cfgr & (1 << 17):
+            base /= 2
+        multiplier = PLLMUL.get((cfgr >> 18) & 0xF, 2)
+        sysclk = base * multiplier
+    elif source == "HSE":
+        multiplier = 1
+        sysclk = hse_value
+    else:
+        multiplier = 1
+        sysclk = 8.0
+
+    hclk = sysclk / HPRE.get((cfgr >> 4) & 0xF, 1)
+    pclk1 = hclk / PPRE.get((cfgr >> 8) & 0x7, 1)
+    pclk2 = hclk / PPRE.get((cfgr >> 11) & 0x7, 1)
+    usb = hclk if cfgr & (1 << 22) else hclk / 1.5
+
+    return {
+        "source": source,
+        "hse_on": hse_on,
+        "hse_assumed": hse_value,
+        "multiplier": multiplier,
+        "sysclk": sysclk,
+        "hclk": hclk,
+        "pclk1": pclk1,
+        "pclk2": pclk2,
+        "usbclk": usb,
+        "cfgr": hx(cfgr),
+    }
+
+
+# --------------------------------------------------------------------------
+# 编译与选项字节
+# --------------------------------------------------------------------------
+
+UV4_CANDIDATES = [
+    r"%ProgramFiles(x86)%\Keil_v5\UV4\UV4.exe",
+    r"%ProgramFiles%\Keil_v5\UV4\UV4.exe",
+    r"C:\Keil_v5\UV4\UV4.exe",
+]
+
+BUILD_ISSUE = re.compile(
+    r"^(?P<file>[^()]+?)\((?P<line>\d+)\):\s*(?P<kind>error|warning):\s*"
+    r"(?:#(?P<code>\d+):\s*)?(?P<text>.*)$"
+)
+LINK_ISSUE = re.compile(
+    r"^(?P<kind>Error|Warning):\s*(?P<code>L\d+[A-Z]*):\s*(?P<text>.*)$"
+)
+
+
+def find_uv4(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p
+        raise ProbeError(f"指定的 UV4 不存在：{p}")
+    from_env = os.environ.get("UV4")
+    if from_env and Path(from_env).is_file():
+        return Path(from_env)
+    from_local = load_local_config().get("uv4")
+    if from_local and Path(from_local).is_file():
+        return Path(from_local)
+    for candidate in UV4_CANDIDATES:
+        expanded = os.path.expandvars(candidate)
+        if Path(expanded).is_file():
+            return Path(expanded)
+    found = shutil.which("UV4.exe")
+    if found:
+        return Path(found)
+    raise ProbeError(
+        "找不到 UV4.exe（Keil 的命令行编译器）。用 --uv4 指定，"
+        "或设环境变量 UV4，或在 probe.local.json 里写 {\"uv4\": \"D:\\\\Keil_v5\\\\UV4\\\\UV4.exe\"}"
+    )
+
+
+def cmd_build(image: ImageMap, cli_path, args) -> dict:
+    project_dir = Path(args.project)
+    projects = sorted(project_dir.rglob("*.uvprojx"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+    if not projects:
+        raise ProbeError(f"{project_dir} 底下没有 .uvprojx")
+    project = projects[0]
+    uv4 = find_uv4(getattr(args, "uv4", None))
+
+    log_path = image.path.with_name(image.path.stem + ".build_log.htm")
+    before = log_path.stat().st_mtime if log_path.is_file() else 0
+
+    flag = "-r" if args.rebuild else "-b"
+    cmd = [str(uv4), flag, project.name, "-j0"]
+    try:
+        done = subprocess.run(cmd, cwd=str(project.parent), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=600)
+    except subprocess.TimeoutExpired:
+        raise ProbeError("编译超时（10 分钟）")
+
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    log_seen = log_path.is_file() and log_path.stat().st_mtime > before
+    if log_seen:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        for raw in text.splitlines():
+            line = raw.strip()
+            match = BUILD_ISSUE.match(line)
+            if match:
+                item = {
+                    "file": match.group("file").split("\\")[-1],
+                    "line": int(match.group("line")),
+                    "code": match.group("code"),
+                    "text": match.group("text").strip(),
+                }
+                (errors if match.group("kind") == "error" else warnings).append(item)
+                continue
+            match = LINK_ISSUE.match(line)
+            if match:
+                item = {"file": None, "line": None, "code": match.group("code"),
+                        "text": match.group("text").strip()}
+                (errors if match.group("kind") == "Error" else warnings).append(item)
+
+    hint = None
+    if done.returncode == 41 or (not log_seen and done.returncode != 0):
+        hint = ("UV4 的批处理在含空格的路径上会静默失败（返回 41）。"
+                "把工程挪到不带空格的路径，或者用 probe 的编译前先复制到临时目录。")
+
+    return {
+        "ok": done.returncode == 0 and not errors,
+        "project": str(project),
+        "action": "rebuild" if args.rebuild else "build",
+        "exit_code": done.returncode,
+        "log_seen": log_seen,
+        "errors": errors,
+        "warnings": warnings,
+        "hint": hint,
+    }
+
+
+def cmd_ob(image: ImageMap, cli_path, args) -> dict:
+    probe = Probe(cli_path, args.sn)
+    out = probe._body(probe._run(["-rOB"]))
+    fields: dict[str, str] = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key and value:
+            fields[key] = value
+    rdp = fields.get("RDP", "?")
+    return {
+        "fields": fields,
+        "rdp": rdp,
+        "locked": "DISABLED" not in rdp.upper(),
+        "flash_writable": fields.get("WRP", "").upper() in ("0XFFFFFFFF", "0xFFFFFFFF", "NONE", ""),
+    }
+
+
+# --------------------------------------------------------------------------
 # 输出
 # --------------------------------------------------------------------------
 
@@ -1136,6 +1392,58 @@ def print_human(verb: str, data: dict) -> None:
             bar = "#" * max(1, int(row["percent"] / 4))
             print(f"  {row['name']:<34} {row['percent']:>5.1f}%  {bar}")
 
+    elif verb == "reset_reason":
+        print("=== 上次为什么重启 ===")
+        print(f"  复位标志 : {data['csr']}")
+        if data["reasons"]:
+            for reason in data["reasons"]:
+                print(f"  原因     : {reason}")
+        else:
+            print(f"  原因     : {data['note']}")
+
+    elif verb == "pin":
+        print(f"=== {data['pin']} ===")
+        print(f"  配置 : {data['config']}")
+        print(f"  输出 : {data['level']}（ODR）")
+        print(f"  读回 : {data['idr_level']}（IDR）")
+
+    elif verb == "clock":
+        print("=== 时钟 ===")
+        print(f"  时钟源 : {data['source']}" + (f" ×{data['multiplier']}" if data["multiplier"] > 1 else ""))
+        print(f"  SYSCLK : {data['sysclk']:g} MHz")
+        print(f"  HCLK   : {data['hclk']:g} MHz")
+        print(f"  PCLK1  : {data['pclk1']:g} MHz  (APB1)")
+        print(f"  PCLK2  : {data['pclk2']:g} MHz  (APB2)")
+        print(f"  USB    : {data['usbclk']:g} MHz")
+        if not data["hse_on"]:
+            print("  注意   : HSE 没使能，用的是内部晶振")
+        else:
+            print(f"  说明   : HSE 按 {data['hse_assumed']:g} MHz 算的，不是的话加 --hse")
+
+    elif verb == "build":
+        print(f"=== 编译（{'全量' if data['action'] == 'rebuild' else '增量'}）===")
+        print(f"  结果 : {'通过' if data['ok'] else '失败'}   退出码 {data['exit_code']}")
+        for item in data["errors"][:12]:
+            where = f"{item['file']}:{item['line']}" if item["file"] else "(链接)"
+            code = f"{item['code']} " if item["code"] else ""
+            print(f"  error  {where:<24} {code}{item['text']}")
+        for item in data["warnings"][:8]:
+            where = f"{item['file']}:{item['line']}" if item["file"] else "(链接)"
+            code = f"{item['code']} " if item["code"] else ""
+            print(f"  warn   {where:<24} {code}{item['text']}")
+        if not data["log_seen"]:
+            print("  说明 : 没找到这次的编译日志")
+        if data["hint"]:
+            print(f"  提示 : {data['hint']}")
+
+    elif verb == "ob":
+        print("=== 选项字节 ===")
+        for key, value in data["fields"].items():
+            print(f"  {key:<12} {value}")
+        print(f"  读保护 : {'已开启（芯片被锁住）' if data['locked'] else '关闭（正常）'}")
+        if data["locked"]:
+            print("  注意   : 解除读保护会整片擦除，程序会没")
+
 
 # --------------------------------------------------------------------------
 # main
@@ -1168,7 +1476,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("volt", "量一下板子的供电电压")
     add("reset", "复位板子")
     add("regs", "看全部寄存器")
-
+    add("reset_reason", "上次为什么重启")
     check = add("check", "烧完到底成没成：一句话判定")
     check.add_argument("--flash", action="store_true", help="先烧最新的 hex")
     check.add_argument("--wait", type=float, default=3.0, help="烧完等几秒再判")
@@ -1177,6 +1485,18 @@ def build_parser() -> argparse.ArgumentParser:
     prof.add_argument("--seconds", type=float, default=10.0)
     prof.add_argument("--interval", type=int, default=100)
     prof.add_argument("--top", type=int, default=8)
+
+    pin_cmd = add("pin", "看一个引脚现在什么状态")
+    pin_cmd.add_argument("pin", metavar="PA12")
+
+    clock_cmd = add("clock", "算实际主频")
+    clock_cmd.add_argument("--hse", type=float, default=8.0, help="外部晶振频率，默认 8MHz")
+
+    build_cmd = add("build", "编译，并把错误变成结构化列表")
+    build_cmd.add_argument("--rebuild", action="store_true", help="全量重编")
+    build_cmd.add_argument("--uv4", help="UV4.exe 路径")
+
+    add("ob", "看选项字节和读保护")
 
     flash = add("flash", "把最新的 hex 烧进去（不用开 Keil）")
     flash.add_argument("--hex")
@@ -1286,6 +1606,8 @@ def main(argv: list[str] | None = None) -> int:
         "size": cmd_size, "volt": cmd_volt, "reset": cmd_reset, "regs": cmd_regs,
         "str": cmd_str, "mem": cmd_mem, "heap": cmd_heap, "flash": cmd_flash,
         "erase": cmd_erase, "diff": cmd_diff, "check": cmd_check, "profile": cmd_profile,
+        "reset_reason": cmd_reset_reason, "pin": cmd_pin, "clock": cmd_clock,
+        "build": cmd_build, "ob": cmd_ob,
     }
     try:
         data = handlers[args.verb](image, cli_path, args)

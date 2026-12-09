@@ -21,7 +21,7 @@ const TIMEOUT_MS = 90_000
 const ACTIONS = [
   'info', 'where', 'why', 'size', 'heap', 'peek', 'str', 'mem', 'sym',
   'snap', 'diff', 'watch', 'regs', 'volt', 'reset', 'flash', 'erase',
-  'check', 'profile',
+  'check', 'profile', 'build', 'reset_reason', 'pin', 'clock', 'ob',
 ]
 
 /* ---------- tool schema helpers (same shape the bundled plugins use) ---------- */
@@ -188,6 +188,16 @@ function buildArgv(args) {
       if (Number.isInteger(args.interval)) argv.push('--interval', String(args.interval))
       if (Number.isInteger(args.top)) argv.push('--top', String(args.top))
       break
+    case 'build':
+      if (args.rebuild === true) argv.push('--rebuild')
+      break
+    case 'pin':
+      if (!args.pin) throw new Error('pin 需要 pin，例如 PA12')
+      argv.push(args.pin)
+      break
+    case 'clock':
+      if (typeof args.hse === 'number') argv.push('--hse', String(args.hse))
+      break
     default:
       break
   }
@@ -240,6 +250,18 @@ function summarize(action, data) {
       return data.top.length
         ? `CPU 热点：${data.top.slice(0, 3).map((r) => `${r.name} ${r.percent}%`).join('，')}`
         : '采样期间没拿到样本'
+    case 'build':
+      return data.ok
+        ? `编译通过${data.warnings.length ? `，${data.warnings.length} 条警告` : ''}`
+        : `编译失败：${data.errors.slice(0, 2).map((e) => `${e.file || '链接'}:${e.line || ''} ${e.text}`).join('；')}`
+    case 'reset_reason':
+      return data.reasons.length ? `上次复位原因：${data.reasons.join('、')}` : data.note
+    case 'pin':
+      return `${data.pin} ${data.config}，输出${data.level}，读回${data.idr_level}`
+    case 'clock':
+      return `SYSCLK ${data.sysclk} MHz（HCLK ${data.hclk}，APB1 ${data.pclk1}）`
+    case 'ob':
+      return data.locked ? `读保护已开启：${data.rdp}` : '读保护关闭，选项字节正常'
     case 'info':
       return `${path.basename(data.map)}：${data.symbols} 个符号，RAM ${data.ram.size} 字节`
     default:
@@ -267,8 +289,11 @@ export function apply(ctx, config = {}) {
       + 'edit); profile = sample the PC for a few seconds and report where CPU time goes; watch = sample '
       + 'a variable over time (the user can only describe a symptom, so use this to observe); snap/diff = '
       + 'capture RAM and compare two captures to see what changed; sym = search the symbol table; '
-      + 'volt = target voltage and chip; reset/flash/erase = reset, program the newest .hex, or mass '
-      + 'erase. Needs a Keil project directory (it reads the .map) and an ST-LINK probe.',
+      + 'volt = target voltage and chip; build = compile with Keil and return structured errors; '
+      + 'reset_reason = why the chip last restarted (power, watchdog, software); pin = one pin\'s mode '
+      + 'and level; clock = the real SYSCLK/APB frequencies; ob = option bytes and read protection; '
+      + 'reset/flash/erase = reset, program the newest .hex, or mass erase. Needs a Keil project '
+      + 'directory (it reads the .map) and an ST-LINK probe.',
     parameters: {
       action: {
         type: 'string',
@@ -327,6 +352,18 @@ export function apply(ctx, config = {}) {
       top: {
         type: 'integer',
         description: 'For profile: how many hot functions to report. Default 8.',
+      },
+      pin: {
+        type: 'string',
+        description: 'For pin: which pin, such as PA12.',
+      },
+      rebuild: {
+        type: 'boolean',
+        description: 'For build: rebuild everything instead of an incremental build.',
+      },
+      hse: {
+        type: 'number',
+        description: 'For clock: crystal frequency in MHz, default 8.',
       },
     },
     output: { schema: LOOSE_OUTPUT, render: (_args, value) => renderText(value) },
