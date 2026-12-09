@@ -1,0 +1,24 @@
+{
+  "name": "dsh-mcu-probe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read and drive a real STM32 board over ST-LINK without opening Keil: where the CPU is, why it crashed, what a variable holds, how much heap is left, and flashing.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "probe.py",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

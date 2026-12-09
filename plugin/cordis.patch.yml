@@ -1,0 +1,4 @@
+- insert:
+    - id: mcu-probe
+      name: dsh-mcu-probe
+      config: {}

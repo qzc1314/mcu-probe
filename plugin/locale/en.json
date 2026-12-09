@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MCU Probe",
+    "description": "Ask a real STM32 board what it is doing over ST-LINK, without opening Keil: where the CPU is, why it crashed, variable and heap values, and flashing."
+  }
+}

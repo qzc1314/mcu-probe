@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="MCU probe">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1f6feb"/>
+  <rect x="19" y="19" width="26" height="26" rx="4" fill="none" stroke="#ffffff" stroke-width="3"/>
+  <path d="M19 27h-7M19 37h-7M45 27h7M45 37h7M27 19v-7M37 19v-7M27 45v7M37 45v7"
+        stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.75"/>
+  <path d="M23 33h4l3-5 4 10 3-5h4"
+        fill="none" stroke="#ffffff" stroke-width="3"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
