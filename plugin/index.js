@@ -377,7 +377,8 @@ export function apply(ctx, config = {}) {
       },
       minutes: {
         type: 'number',
-        description: 'For monitor: how many minutes to keep watching. Default 10.',
+        description: 'For monitor: how many minutes to keep watching. Default 10. '
+          + 'Heads up: this one call blocks for that long, so pick the shortest window that fits.',
       },
     },
     output: { schema: LOOSE_OUTPUT, render: (_args, value) => renderText(value) },
@@ -385,10 +386,11 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const argv = buildArgv(args)
       ctx.logger?.debug?.(`mcu-probe: probe.py ${argv.join(' ')}`)
-      // 长任务（profile / monitor）要按参数放宽超时，否则会被 90 秒砍掉
-      const budget = TIMEOUT_MS
-        + (Number(args.seconds) || 0) * 1000
-        + (Number(args.minutes) || 0) * 60_000
+      // 长任务要按「实际会用多少时间」放宽超时：参数没传时 probe.py 会走默认值，
+      // 所以这里必须按默认值兜底，否则 monitor 还没跑完就被 90 秒砍掉。
+      const seconds = Math.max(Number(args.seconds) || 0, args.action === 'profile' ? 10 : 0)
+      const minutes = Math.max(Number(args.minutes) || 0, args.action === 'monitor' ? 10 : 0)
+      const budget = TIMEOUT_MS + seconds * 1000 + minutes * 60_000
       const text = await runProbe(argv, exec?.signal, budget)
       let data
       try {
