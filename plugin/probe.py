@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""probe.py —— 傻瓜式 MCU 探针 v0.1
+r"""probe.py —— 单片机运行时探针 v0.1
 
 不开 Keil 界面、不装驱动，直接问板子三件事：
 
@@ -820,7 +820,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="probe.py", parents=[common],
-        description="傻瓜式 MCU 探针：不开 Keil 界面就能问板子在干什么。",
+        description="单片机运行时探针：不开 IDE 就能看板子在干什么。",
     )
     sub = parser.add_subparsers(dest="verb", required=True)
 

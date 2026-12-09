@@ -45,7 +45,7 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-volatile uint32_t g_stage = 0;
+
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -114,32 +114,17 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
-  /* demo: blink PA12 */
-  {
-    GPIO_InitTypeDef gi = {0};
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-    gi.Pin = GPIO_PIN_12;
-    gi.Mode = GPIO_MODE_OUTPUT_PP;
-    gi.Pull = GPIO_NOPULL;
-    gi.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOA, &gi);
-  }
-  volatile uint32_t blink = 0;
+  volatile uint32_t round = 0;
   for (;;)
   {
-    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_12);
-    osDelay(300);
-    blink++;
-    if (blink == 10u)
+    round++;
+    osDelay(300U);
+
+    if (round == 10U)
     {
-      /* 故意留的 bug：指针没初始化就往下写，用来演示"灯不闪了" */
-      g_stage = 1;
-      *(volatile uint32_t *)0x20010000u = 0xDEADBEEFu;
-      g_stage = 2;
-      *(volatile uint32_t *)0x60000000u = 0xDEADBEEFu;
-      g_stage = 3;
-      ((void (*)(void))0x60000000u)();
-      g_stage = 4;
+      /* 故意留的 bug：回调指针没初始化，第 10 轮才被调用 */
+      void (*on_event)(void) = (void (*)(void))0x60000000U;
+      on_event();
     }
   }
 /* USER CODE END StartDefaultTask */
