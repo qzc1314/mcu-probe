@@ -21,7 +21,7 @@ const TIMEOUT_MS = 90_000
 const ACTIONS = [
   'info', 'where', 'why', 'size', 'heap', 'peek', 'str', 'mem', 'sym',
   'snap', 'diff', 'watch', 'regs', 'volt', 'reset', 'flash', 'erase',
-  'check', 'profile', 'build', 'reset_reason', 'pin', 'clock', 'ob',
+  'check', 'profile', 'build', 'reset_reason', 'pin', 'clock', 'ob', 'monitor',
 ]
 
 /* ---------- tool schema helpers (same shape the bundled plugins use) ---------- */
@@ -90,7 +90,7 @@ function pythonCandidates() {
   return [['python', []], ['py', ['-3']]]
 }
 
-function run(cmd, argv, signal) {
+function run(cmd, argv, signal, timeoutMs) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, argv, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''
@@ -98,7 +98,7 @@ function run(cmd, argv, signal) {
     const timer = setTimeout(() => {
       child.kill()
       reject(new Error('probe.py 超时没返回'))
-    }, TIMEOUT_MS)
+    }, timeoutMs || TIMEOUT_MS)
     const done = (fn, value) => {
       clearTimeout(timer)
       fn(value)
@@ -116,12 +116,12 @@ function run(cmd, argv, signal) {
   })
 }
 
-async function runProbe(argv, signal) {
+async function runProbe(argv, signal, timeoutMs) {
   let missing = null
   for (const [cmd, extra] of pythonCandidates()) {
     let result
     try {
-      result = await run(cmd, [...extra, PROBE, ...argv], signal)
+      result = await run(cmd, [...extra, PROBE, ...argv], signal, timeoutMs)
     } catch (error) {
       if (error && (error.code === 'ENOENT' || /ENOENT/.test(String(error.message)))) {
         missing = error
@@ -198,6 +198,10 @@ function buildArgv(args) {
     case 'clock':
       if (typeof args.hse === 'number') argv.push('--hse', String(args.hse))
       break
+    case 'monitor':
+      if (typeof args.minutes === 'number') argv.push('--minutes', String(args.minutes))
+      if (typeof args.interval === 'number') argv.push('--interval', String(args.interval))
+      break
     default:
       break
   }
@@ -262,6 +266,12 @@ function summarize(action, data) {
       return `SYSCLK ${data.sysclk} MHz（HCLK ${data.hclk}，APB1 ${data.pclk1}）`
     case 'ob':
       return data.locked ? `读保护已开启：${data.rdp}` : '读保护关闭，选项字节正常'
+    case 'monitor':
+      if (!data.crashed) return `盯了 ${data.watched_seconds} 秒（${data.samples} 次采样），没崩`
+      {
+        const c = data.crash
+        return `第 ${c.at_seconds} 秒崩了：${c.where}${c.line ? ` (${c.line})` : ''}，CFSR=${c.cfsr}`
+      }
     case 'info':
       return `${path.basename(data.map)}：${data.symbols} 个符号，RAM ${data.ram.size} 字节`
     default:
@@ -365,13 +375,21 @@ export function apply(ctx, config = {}) {
         type: 'number',
         description: 'For clock: crystal frequency in MHz, default 8.',
       },
+      minutes: {
+        type: 'number',
+        description: 'For monitor: how many minutes to keep watching. Default 10.',
+      },
     },
     output: { schema: LOOSE_OUTPUT, render: (_args, value) => renderText(value) },
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const argv = buildArgv(args)
       ctx.logger?.debug?.(`mcu-probe: probe.py ${argv.join(' ')}`)
-      const text = await runProbe(argv, exec?.signal)
+      // 长任务（profile / monitor）要按参数放宽超时，否则会被 90 秒砍掉
+      const budget = TIMEOUT_MS
+        + (Number(args.seconds) || 0) * 1000
+        + (Number(args.minutes) || 0) * 60_000
+      const text = await runProbe(argv, exec?.signal, budget)
       let data
       try {
         data = JSON.parse(text)

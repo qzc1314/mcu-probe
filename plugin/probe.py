@@ -686,6 +686,18 @@ def cmd_why(image: ImageMap, cli_path, args) -> dict:
     words = probe.read_words(sp & ~3, 8) if 0x20000000 <= sp < 0x20020000 else [0] * 8
     probe.run_app()
 
+    ram_base, ram_size = image.ram
+    sp_in_ram = ram_base <= sp < ram_base + ram_size
+    frame_empty = all(word == 0 for word in words)
+    trusted = sp_in_ram and not frame_empty
+    if trusted:
+        trust_note = None
+    elif not sp_in_ram:
+        trust_note = (f"栈指针 {hx(sp)} 不在 RAM 里"
+                      f"（{hx(ram_base)}~{hx(ram_base + ram_size)}），栈上那份现场是垃圾")
+    else:
+        trust_note = "栈帧读出来是空的，现场已经被破坏"
+
     def resolve(value: int) -> str | None:
         symbol = image.at(value)
         if not symbol:
@@ -697,13 +709,15 @@ def cmd_why(image: ImageMap, cli_path, args) -> dict:
         "irq": ipsr,
         "stack": "任务栈" if using_psp else "主栈",
         "sp": hx(sp),
+        "frame_trusted": trusted,
+        "trust_note": trust_note,
         "pc": hx(words[6]),
-        "pc_symbol": resolve(words[6]),
-        "pc_line": line_hint(image, words[6]),
+        "pc_symbol": resolve(words[6]) if trusted else None,
+        "pc_line": line_hint(image, words[6]) if trusted else None,
         "caller": hx(words[5]),
-        "caller_symbol": resolve(words[5]),
+        "caller_symbol": resolve(words[5]) if trusted else None,
         # LR 是「调用之后」的地址，往回退一条指令才是调用那一行
-        "caller_line": line_hint(image, max(words[5] - 2, 0)),
+        "caller_line": line_hint(image, max(words[5] - 2, 0)) if trusted else None,
         "frame": {
             "r0": hx(words[0]), "r1": hx(words[1]), "r2": hx(words[2]), "r3": hx(words[3]),
             "r12": hx(words[4]), "lr": hx(words[5]), "pc": hx(words[6]), "xpsr": hx(words[7]),
@@ -726,7 +740,7 @@ def cmd_snap(image: ImageMap, cli_path, args) -> dict:
     ram_base, ram_size = image.ram
     size = args.size or ram_size
     dest = Path(args.out) if args.out else (
-        Path.cwd() / f"snap_{time.strftime('%Y%m%d_%H%M%S')}.bin"
+        image.path.parent / f"snap_{time.strftime('%Y%m%d_%H%M%S')}.bin"
     )
     probe = Probe(cli_path, args.sn)
     probe.dump(ram_base, size, dest)
@@ -956,6 +970,57 @@ def cmd_profile(image: ImageMap, cli_path, args) -> dict:
         for name, count in hits.most_common(args.top)
     ] if total else []
     return {"seconds": args.seconds, "samples": total, "crashed": crashed, "top": rows}
+
+
+def cmd_monitor(image: ImageMap, cli_path, args) -> dict:
+    """守着：每隔一会儿看一眼，一崩就记下时间点和线索。"""
+    probe = Probe(cli_path, args.sn)
+    interval = max(2.0, float(args.interval))
+    deadline = time.time() + args.minutes * 60
+    start = time.time()
+    stream = not getattr(args, "json", False)
+    samples = 0
+    crash = None
+
+    while time.time() < deadline:
+        regs = probe.regs()
+        samples += 1
+        ipsr = regs.get("IPSR", 0) & 0x1FF
+        pc = regs["PC"]
+        symbol = image.at(pc)
+        elapsed = int(time.time() - start)
+
+        if ipsr == 3 or symbol is None:
+            fault = {name: probe.read_words(addr, 1)[0] for name, addr in SCB.items()}
+            crash = {
+                "at_seconds": elapsed,
+                "pc": hx(pc),
+                "sp": hx(regs.get("MSP", 0)),
+                "irq": ipsr,
+                "where": (f"{symbol['name']} + 0x{(pc & ~1) - (symbol['addr'] & ~1):X}"
+                          if symbol else hx(pc)),
+                "line": line_hint(image, pc),
+                "cfsr": hx(fault["CFSR"]),
+                "reasons": [text for bit, text in CFSR_BITS if fault["CFSR"] & bit],
+            }
+            if stream:
+                print(f"[{elapsed:>5}s] 崩了：{crash['where']}   CFSR={crash['cfsr']}")
+            break
+
+        if stream:
+            hint = line_hint(image, pc)
+            print(f"[{elapsed:>5}s] 正常 · {symbol['name'] if symbol else hx(pc)}"
+                  + (f"  [{hint}]" if hint else ""))
+        time.sleep(interval)
+
+    return {
+        "minutes": args.minutes,
+        "interval": interval,
+        "samples": samples,
+        "watched_seconds": int(time.time() - start),
+        "crashed": crash is not None,
+        "crash": crash,
+    }
 
 
 def cmd_flash(image: ImageMap, cli_path, args) -> dict:
@@ -1282,6 +1347,14 @@ def print_human(verb: str, data: dict) -> None:
     elif verb == "why":
         if not data["crashed"]:
             print(data["note"])
+        elif not data.get("frame_trusted", True):
+            print("=== 为什么崩 ===")
+            print(f"  崩在哪   : 查不到 —— {data['trust_note']}")
+            for reason in data["reasons"]:
+                print(f"  线索     : {reason}")
+            print(f"  栈指针   : {data['sp']}（{data['stack']}）")
+            print(f"  硬件记录 : " + "  ".join(f"{k}={v}" for k, v in data["fault_registers"].items()))
+            print("  说明     : 现场已经被破坏，只能给到硬件寄存器这一层线索")
         else:
             print("=== 为什么崩 ===")
             target = data["pc_symbol"] or f"{data['pc']}（不在 Flash 代码区）"
@@ -1444,6 +1517,17 @@ def print_human(verb: str, data: dict) -> None:
         if data["locked"]:
             print("  注意   : 解除读保护会整片擦除，程序会没")
 
+    elif verb == "monitor":
+        if data["crashed"]:
+            crash = data["crash"]
+            print(f"崩了：第 {crash['at_seconds']} 秒，{crash['where']}"
+                  + (f"   [{crash['line']}]" if crash["line"] else ""))
+            print(f"  PC={crash['pc']}  SP={crash['sp']}  CFSR={crash['cfsr']}")
+            if crash["reasons"]:
+                print(f"  线索：{'；'.join(crash['reasons'])}")
+        else:
+            print(f"盯了 {data['watched_seconds']} 秒（采样 {data['samples']} 次），没崩")
+
 
 # --------------------------------------------------------------------------
 # main
@@ -1497,6 +1581,10 @@ def build_parser() -> argparse.ArgumentParser:
     build_cmd.add_argument("--uv4", help="UV4.exe 路径")
 
     add("ob", "看选项字节和读保护")
+
+    mon = add("monitor", "守着板子，一崩就记下现场")
+    mon.add_argument("--minutes", type=float, default=10.0)
+    mon.add_argument("--interval", type=float, default=10.0, help="每隔几秒看一次")
 
     flash = add("flash", "把最新的 hex 烧进去（不用开 Keil）")
     flash.add_argument("--hex")
@@ -1607,7 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
         "str": cmd_str, "mem": cmd_mem, "heap": cmd_heap, "flash": cmd_flash,
         "erase": cmd_erase, "diff": cmd_diff, "check": cmd_check, "profile": cmd_profile,
         "reset_reason": cmd_reset_reason, "pin": cmd_pin, "clock": cmd_clock,
-        "build": cmd_build, "ob": cmd_ob,
+        "build": cmd_build, "ob": cmd_ob, "monitor": cmd_monitor,
     }
     try:
         data = handlers[args.verb](image, cli_path, args)

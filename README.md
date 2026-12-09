@@ -97,6 +97,7 @@ Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序�
 | 它现在跑到哪了 | `python probe.py where -p 工程目录` |
 | **烧完到底成没成（一句话）** | `python probe.py check --flash -p 工程目录` |
 | **CPU 时间花在哪个函数** | `python probe.py profile --seconds 10 -p 工程目录` |
+| **守着板子，一崩就记下来** | `python probe.py monitor --minutes 30 -p 工程目录` |
 | **上次为什么重启** | `python probe.py reset_reason -p 工程目录` |
 | **这个引脚现在什么状态** | `python probe.py pin PA12 -p 工程目录` |
 | **实际主频多少** | `python probe.py clock -p 工程目录` |
