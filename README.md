@@ -29,11 +29,11 @@ python probe.py where -p D:\my-project
 ```
 === 现在在哪 ===
   结论   : 在跑，但 CPU 在空闲任务里转 —— 没活干，等中断
-  位置   : prvIdleTask + 0x3E
-  PC     : 0x080014B2
+  位置   : prvIdleTask + 0x3E   [tasks.c:3432]
+  PC     : 0x0800127E
   主栈   : 0x20001FF0
   任务栈 : 0x20000950
-  返回   : 0x080018B9
+  返回   : 0x08001685
 ```
 
 程序崩了的时候：
@@ -59,13 +59,15 @@ python probe.py where -p D:\my-project
 > python probe.py why -p D:\my-project
 === 为什么崩 ===
   崩在哪   : 0x60000000（不在 Flash 代码区）
-  谁跳过去 : StartDefaultTask + 0x20   (LR = 0x08000D81)
+  谁跳过去 : StartDefaultTask + 0x20   [freertos.c:127]   (LR = 0x08000D81)
   原因     : 跳进了一段不是代码的地方
   出错栈   : 任务栈 @ 0x20000F88
   硬件记录 : CFSR=0x00020000  HFSR=0x40000000
 ```
 
-顺着 `StartDefaultTask + 0x20` 回源码一看，就是那句没初始化的回调调用。
+顺着 `StartDefaultTask + 0x20` 回源码一看，就是那句没初始化的回调调用（`freertos.c` 第 127 行）。
+
+源码行号是直接从 `.axf` 里的 DWARF 行表解出来的，不依赖 Keil 的调试界面；工程没开调试信息时自动退回「函数名 + 偏移」。
 
 `why` 做的是：读硬件故障寄存器（CFSR/BFAR）+ 从栈里把「出事那一刻的现场」刨出来。
 Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序已经死在死循环里，
@@ -79,7 +81,7 @@ Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序�
 |---|---|
 | `check`：烧完一条命令判死活（PASS/FAIL + 在哪 + 堆/占用） | 烧完自己盯着看现象，或者手动 halt 看在哪 |
 | `profile`：采样几秒，回答「CPU 时间花在哪个函数」 | 有性能分析器，但要配置、要人看结果 |
-| `why`：崩了直接给故障地址、从哪个函数跳过去、硬件原因 | 停在 HardFault_Handler，自己从栈里刨 R14/PC |
+| `why`：崩了直接给故障地址、从哪个函数跳过去、**哪一行**、硬件原因 | 停在 HardFault_Handler，自己从栈里刨 R14/PC，再对着汇编找行 |
 | `snap` + `diff`：两次内存快照对比，指出哪个变量变了 | 没有这个动作，只能一个个变量盯着看 |
 
 因为它们都是**命令**，所以能串起来：烧录 → 等 → 判定 → 崩了查现场 → 抓快照 → 再烧。

@@ -204,7 +204,9 @@ function summarize(action, data) {
       return `${data.verdict} — ${data.where} (${data.pc})`
     case 'why':
       return data.crashed
-        ? `崩在 ${data.pc_symbol || data.pc}，来自 ${data.caller_symbol || data.caller}${data.reasons.length ? `；${data.reasons.join('；')}` : ''}`
+        ? `崩在 ${data.pc_symbol || data.pc}，来自 ${data.caller_symbol || data.caller}`
+          + (data.caller_line ? ` (${data.caller_line})` : '')
+          + (data.reasons.length ? `；${data.reasons.join('；')}` : '')
         : data.note
     case 'size':
       return data.regions.map((r) => `${r.name} ${r.percent}%`).join(' / ') || '没有区域信息'

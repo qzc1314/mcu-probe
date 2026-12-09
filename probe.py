@@ -163,6 +163,18 @@ class ImageMap:
                     "size": int(r.group(3), 16),
                     "max": int(r.group(4), 16),
                 }
+        self.axf = find_axf(path)
+        self._lines_loaded = False
+        self._lines: LineTable | None = None
+
+    @property
+    def lines(self) -> "LineTable | None":
+        if not self._lines_loaded:
+            self._lines_loaded = True
+            if self.axf:
+                table = LineTable(self.axf)
+                self._lines = table if table.rows else None
+        return self._lines
 
     @property
     def ram(self) -> tuple[int, int]:
@@ -203,6 +215,204 @@ class ImageMap:
             if inside and (best is None or start > (best["addr"] & ~1)):
                 best = sym
         return best
+
+
+# --------------------------------------------------------------------------
+# 源码行号：直接读 .axf 里的 DWARF 行表
+# --------------------------------------------------------------------------
+
+def find_axf(map_path: Path) -> Path | None:
+    same = map_path.with_suffix(".axf")
+    if same.is_file():
+        return same
+    found = sorted(map_path.parent.rglob("*.axf"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    return found[0] if found else None
+
+
+class LineTable:
+    """地址 → (文件, 行号)。只认 DWARF 2/3/4 的行表，认不出来就当没有。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.rows: list[tuple[int, str, int, int]] = []
+        self.seq_end: dict[int, int] = {}
+        try:
+            self._load()
+        except Exception:
+            self.rows = []
+            self.seq_end = {}
+
+    def _load(self) -> None:
+        blob, base = _read_section(self.path.read_bytes(), ".debug_line")
+        rows: list[tuple[int, str, int, int]] = []
+        seq_end: dict[int, int] = {}
+        seq = 0
+        pos = 0
+        while pos < len(blob):
+            length = struct.unpack_from("<I", blob, pos)[0]
+            if length == 0:
+                break
+            unit_end = pos + 4 + length
+            pos += 4
+            version = struct.unpack_from("<H", blob, pos)[0]
+            pos += 2
+            header_len = struct.unpack_from("<I", blob, pos)[0]
+            pos += 4
+            header_end = pos + header_len
+
+            min_inst = blob[pos]
+            pos += 1
+            if version >= 4:
+                pos += 1
+            pos += 1                                    # default_is_stmt
+            line_base = struct.unpack_from("<b", blob, pos)[0]
+            pos += 1
+            line_range = blob[pos]
+            pos += 1
+            opcode_base = blob[pos]
+            pos += 1
+            std = list(blob[pos:pos + opcode_base - 1])
+            pos += opcode_base - 1
+
+            while blob[pos] != 0:                       # include_directories
+                pos = blob.index(b"\x00", pos) + 1
+            pos += 1
+
+            files: list[str] = []
+            while True:                                 # file_names
+                end = blob.index(b"\x00", pos)
+                if end == pos:
+                    pos += 1
+                    break
+                files.append(blob[pos:end].decode(errors="replace"))
+                pos = end + 1
+                _, pos = _uleb(blob, pos)
+                _, pos = _uleb(blob, pos)
+                _, pos = _uleb(blob, pos)
+
+            pos = header_end
+            address, file_index, line = 0, 1, 1
+            while pos < unit_end:
+                op = blob[pos]
+                pos += 1
+                if op >= opcode_base:
+                    adjust = op - opcode_base
+                    address += (adjust // line_range) * min_inst
+                    line += line_base + (adjust % line_range)
+                    if 0 < file_index <= len(files):
+                        rows.append((address, files[file_index - 1], line, seq))
+                elif op == 0:
+                    size, pos = _uleb(blob, pos)
+                    sub = blob[pos]
+                    pos += 1
+                    if sub == 1:                        # end_sequence
+                        seq_end[seq] = address
+                        seq += 1
+                        address, file_index, line = 0, 1, 1
+                    elif sub == 2:                      # set_address
+                        address = struct.unpack_from("<I", blob, pos)[0]
+                    pos += size - 1
+                elif op == 1:                           # copy
+                    if 0 < file_index <= len(files):
+                        rows.append((address, files[file_index - 1], line, seq))
+                elif op == 2:
+                    advance, pos = _uleb(blob, pos)
+                    address += advance * min_inst
+                elif op == 3:
+                    step, pos = _sleb(blob, pos)
+                    line += step
+                elif op == 4:
+                    file_index, pos = _uleb(blob, pos)
+                elif op == 8:
+                    address += ((255 - opcode_base) // line_range) * min_inst
+                elif op == 9:
+                    address += struct.unpack_from("<H", blob, pos)[0]
+                    pos += 2
+                else:
+                    for _ in range(std[op - 1] if op - 1 < len(std) else 0):
+                        _, pos = _uleb(blob, pos)
+            pos = unit_end
+
+        rows.sort()
+        self.rows = rows
+        self.seq_end = seq_end
+
+    def lookup(self, address: int) -> tuple[int, str, int, int] | None:
+        lo, hi, best = 0, len(self.rows) - 1, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self.rows[mid][0] <= address:
+                best = self.rows[mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is None:
+            return None
+        # 地址落在这一段的末尾之外（比如跳到不存在的 0x60000000），不算命中
+        end = self.seq_end.get(best[3])
+        if end is not None and address >= end:
+            return None
+        return best
+
+
+def _uleb(buf: bytes, pos: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return value, pos
+
+
+def _sleb(buf: bytes, pos: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            if byte & 0x40:
+                value -= 1 << shift
+            return value, pos
+
+
+def _read_section(data: bytes, wanted: str) -> tuple[bytes, int]:
+    """从 ELF 里取一个段的内容。"""
+    if data[:4] != b"\x7fELF":
+        raise ValueError("not an ELF file")
+    shoff = struct.unpack_from("<I", data, 0x20)[0]
+    shentsize = struct.unpack_from("<H", data, 0x2E)[0]
+    shnum = struct.unpack_from("<H", data, 0x30)[0]
+    shstrndx = struct.unpack_from("<H", data, 0x32)[0]
+
+    def header(index: int) -> tuple[int, int]:
+        off = shoff + index * shentsize
+        name, _t, _f, _a, soff, size = struct.unpack_from("<IIIIII", data, off)
+        return name, soff, size
+
+    _n, str_off, _s = header(shstrndx)
+    for index in range(shnum):
+        name, soff, size = header(index)
+        start = str_off + name
+        end = data.index(b"\x00", start)
+        if data[start:end].decode(errors="replace") == wanted:
+            return data[soff:soff + size], soff
+    raise ValueError(f"section {wanted} not found")
+
+
+def line_hint(image: "ImageMap", address: int) -> str | None:
+    table = image.lines
+    if not table:
+        return None
+    hit = table.lookup(address & ~1)
+    if not hit:
+        return None
+    name, line = hit[1].replace("\\", "/").split("/")[-1], hit[2]
+    return f"{name}:{line}"
 
 
 # --------------------------------------------------------------------------
@@ -392,6 +602,10 @@ def cmd_where(image: ImageMap, cli_path, args) -> dict:
     else:
         where = "（.map 里查不到这段地址）"
 
+    line = line_hint(image, pc)
+    if line:
+        where = f"{where}   [{line}]"
+
     verdict = "在跑"
     if ipsr:
         verdict = f"正在中断 #{ipsr} {EXC_NAMES.get(ipsr, '')}".strip()
@@ -403,6 +617,7 @@ def cmd_where(image: ImageMap, cli_path, args) -> dict:
     return {
         "pc": hx(pc),
         "where": where,
+        "line": line_hint(image, pc),
         "irq": ipsr,
         "verdict": verdict,
         "msp": hx(regs.get("MSP", 0)),
@@ -476,8 +691,11 @@ def cmd_why(image: ImageMap, cli_path, args) -> dict:
         "sp": hx(sp),
         "pc": hx(words[6]),
         "pc_symbol": resolve(words[6]),
+        "pc_line": line_hint(image, words[6]),
         "caller": hx(words[5]),
         "caller_symbol": resolve(words[5]),
+        # LR 是「调用之后」的地址，往回退一条指令才是调用那一行
+        "caller_line": line_hint(image, max(words[5] - 2, 0)),
         "frame": {
             "r0": hx(words[0]), "r1": hx(words[1]), "r2": hx(words[2]), "r3": hx(words[3]),
             "r12": hx(words[4]), "lr": hx(words[5]), "pc": hx(words[6]), "xpsr": hx(words[7]),
@@ -674,6 +892,9 @@ def cmd_check(image: ImageMap, cli_path, args) -> dict:
         verdict, ok = "PASS 活着", True
 
     where = f"{symbol['name']} + 0x{offset:X}" if symbol else f"0x{pc:08X}"
+    hint = line_hint(image, pc)
+    if hint:
+        where = f"{where}   [{hint}]"
 
     usage = None
     try:
@@ -808,9 +1029,12 @@ def print_human(verb: str, data: dict) -> None:
         else:
             print("=== 为什么崩 ===")
             target = data["pc_symbol"] or f"{data['pc']}（不在 Flash 代码区）"
+            if data.get("pc_line"):
+                target += f"   [{data['pc_line']}]"
             print(f"  崩在哪   : {target}")
             if data["caller_symbol"]:
-                print(f"  谁跳过去 : {data['caller_symbol']}   (LR = {data['caller']})")
+                tail = f"   [{data['caller_line']}]" if data.get("caller_line") else ""
+                print(f"  谁跳过去 : {data['caller_symbol']}{tail}   (LR = {data['caller']})")
             else:
                 print(f"  上一跳   : {data['caller']}")
             for reason in data["reasons"]:
