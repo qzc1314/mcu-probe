@@ -34,6 +34,7 @@ import struct
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -602,41 +603,130 @@ def cmd_mem(image: ImageMap, cli_path, args) -> dict:
     return {"addr": hx(addr), "count": len(words), "words": [hx(w) for w in words]}
 
 
-def cmd_heap(image: ImageMap, cli_path, args) -> dict:
-    heap = image.find("ucHeap")
+def _heap_usage(probe: "Probe", image: ImageMap) -> dict | None:
+    """读 heap_4 的空闲链表。不是 heap_4 就返回 None。"""
+    heap = image.symbols.get("ucHeap")
     start = image.symbols.get("xStart")
     endvar = image.symbols.get("pxEnd")
-    if not start or not endvar:
-        raise ProbeError("这个工程不是 heap_4（.map 里没有 xStart / pxEnd）")
-
-    probe = Probe(cli_path, args.sn)
-    try:
-        head = probe.read_words(start["addr"], 2)          # {pxNextFreeBlock, xBlockSize}
-        end = probe.read_words(endvar["addr"], 1)[0]
-        blocks = []
-        addr = head[0]
-        for _ in range(256):
-            if not addr or addr == end:
-                break
-            if not (0x20000000 <= addr < 0x20010000):
-                break
-            nxt, size = probe.read_words(addr, 2)
-            blocks.append({"addr": hx(addr), "size": size})
-            addr = nxt
-    finally:
-        probe.run_app()
-
+    if not (heap and start and endvar):
+        return None
+    head = probe.read_words(start["addr"], 2)
+    end = probe.read_words(endvar["addr"], 1)[0]
+    blocks = []
+    addr = head[0]
+    for _ in range(256):
+        if not addr or addr == end or not (0x20000000 <= addr < 0x20010000):
+            break
+        nxt, size = probe.read_words(addr, 2)
+        blocks.append({"addr": hx(addr), "size": size})
+        addr = nxt
     free = sum(b["size"] for b in blocks)
-    largest = max((b["size"] for b in blocks), default=0)
     return {
         "heap": hx(heap["addr"]),
         "total": heap["size"],
         "free": free,
         "used": heap["size"] - free,
         "free_blocks": len(blocks),
-        "largest_free": largest,
+        "largest_free": max((b["size"] for b in blocks), default=0),
         "blocks": blocks[:20],
     }
+
+
+def cmd_heap(image: ImageMap, cli_path, args) -> dict:
+    probe = Probe(cli_path, args.sn)
+    try:
+        usage = _heap_usage(probe, image)
+    finally:
+        probe.run_app()
+    if usage is None:
+        raise ProbeError("这个工程不是 heap_4（.map 里没有 xStart / pxEnd）")
+    return usage
+
+
+def cmd_check(image: ImageMap, cli_path, args) -> dict:
+    """烧完到底成没成：一句话回答。"""
+    probe = Probe(cli_path, args.sn)
+    flashed = None
+
+    if args.flash:
+        found = sorted(Path(args.project).rglob("*.hex"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        if not found:
+            raise ProbeError("工程目录里没有 .hex，先编译一次")
+        probe.program(found[0])
+        flashed = str(found[0])
+
+    time.sleep(args.wait)
+
+    regs = probe.regs()
+    ipsr = regs.get("IPSR", 0) & 0x1FF
+    pc = regs["PC"]
+    symbol = image.at(pc)
+    offset = (pc & ~1) - (symbol["addr"] & ~1) if symbol else 0
+
+    if ipsr == 3:
+        verdict, ok = "FAIL 崩了：卡在 HardFault", False
+    elif ipsr:
+        verdict, ok = f"FAIL 卡在中断 #{ipsr} {EXC_NAMES.get(ipsr, '')}".strip(), False
+    elif symbol is None:
+        verdict, ok = f"FAIL PC 落在 0x{pc:08X}，不像正常代码", False
+    else:
+        verdict, ok = "PASS 活着", True
+
+    where = f"{symbol['name']} + 0x{offset:X}" if symbol else f"0x{pc:08X}"
+
+    usage = None
+    try:
+        usage = _heap_usage(probe, image)
+    except ProbeError:
+        usage = None
+
+    flash_region = _region(image, ("IROM", "ROM"))
+    ram_region = _region(image, ("IRAM", "RAM"))
+
+    return {
+        "ok": ok,
+        "verdict": verdict,
+        "where": where,
+        "pc": hx(pc),
+        "irq": ipsr,
+        "flashed": flashed,
+        "heap": usage,
+        "flash_percent": round(flash_region["size"] * 100.0 / flash_region["max"], 1) if flash_region and flash_region["max"] else None,
+        "ram_percent": round(ram_region["size"] * 100.0 / ram_region["max"], 1) if ram_region and ram_region["max"] else None,
+    }
+
+
+def cmd_profile(image: ImageMap, cli_path, args) -> dict:
+    """隔一会儿停一下读 PC，统计 CPU 时间花在哪个函数上。"""
+    probe = Probe(cli_path, args.sn)
+    deadline = time.time() + args.seconds
+    hits: Counter = Counter()
+    total = 0
+    crashed = False
+    try:
+        while time.time() < deadline:
+            regs = probe.regs()
+            ipsr = regs.get("IPSR", 0) & 0x1FF
+            pc = regs["PC"]
+            if ipsr == 3:
+                crashed = True
+                hits["<HardFault>"] += 1
+            elif ipsr:
+                hits[f"<IRQ {EXC_NAMES.get(ipsr, ipsr)}>"] += 1
+            else:
+                symbol = image.at(pc)
+                hits[symbol["name"] if symbol else f"<0x{pc:08X}>"] += 1
+            total += 1
+            time.sleep(args.interval / 1000.0)
+    finally:
+        probe.run_app()
+
+    rows = [
+        {"name": name, "samples": count, "percent": round(count * 100.0 / total, 1)}
+        for name, count in hits.most_common(args.top)
+    ] if total else []
+    return {"seconds": args.seconds, "samples": total, "crashed": crashed, "top": rows}
 
 
 def cmd_flash(image: ImageMap, cli_path, args) -> dict:
@@ -802,6 +892,26 @@ def print_human(verb: str, data: dict) -> None:
             where = change["symbol"] or "（没对应到变量）"
             print(f"  {change['addr']}  {where}   {change['old']} -> {change['new']}")
 
+    elif verb == "check":
+        print(f"=== 自检 ===")
+        if data["flashed"]:
+            print(f"  烧写     : {data['flashed']}")
+        print(f"  结论     : {data['verdict']}")
+        print(f"  现在在   : {data['where']}   ({data['pc']})")
+        if data["heap"]:
+            h = data["heap"]
+            print(f"  堆       : {h['used']}/{h['total']} 字节已用，最大可用块 {h['largest_free']}")
+        if data["ram_percent"] is not None:
+            print(f"  占用     : Flash {data['flash_percent']}%  RAM {data['ram_percent']}%")
+
+    elif verb == "profile":
+        print(f"=== CPU 采样（{data['seconds']} 秒 / {data['samples']} 个样本）===")
+        if data["crashed"]:
+            print("  注意：采样期间发现 HardFault，程序崩了")
+        for row in data["top"]:
+            bar = "#" * max(1, int(row["percent"] / 4))
+            print(f"  {row['name']:<34} {row['percent']:>5.1f}%  {bar}")
+
 
 # --------------------------------------------------------------------------
 # main
@@ -834,6 +944,15 @@ def build_parser() -> argparse.ArgumentParser:
     add("volt", "量一下板子的供电电压")
     add("reset", "复位板子")
     add("regs", "看全部寄存器")
+
+    check = add("check", "烧完到底成没成：一句话判定")
+    check.add_argument("--flash", action="store_true", help="先烧最新的 hex")
+    check.add_argument("--wait", type=float, default=3.0, help="烧完等几秒再判")
+
+    prof = add("profile", "采样看 CPU 时间花在哪个函数")
+    prof.add_argument("--seconds", type=float, default=10.0)
+    prof.add_argument("--interval", type=int, default=100)
+    prof.add_argument("--top", type=int, default=8)
 
     flash = add("flash", "把最新的 hex 烧进去（不用开 Keil）")
     flash.add_argument("--hex")
@@ -942,7 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
         "sym": cmd_sym, "snap": cmd_snap, "watch": cmd_watch,
         "size": cmd_size, "volt": cmd_volt, "reset": cmd_reset, "regs": cmd_regs,
         "str": cmd_str, "mem": cmd_mem, "heap": cmd_heap, "flash": cmd_flash,
-        "erase": cmd_erase, "diff": cmd_diff,
+        "erase": cmd_erase, "diff": cmd_diff, "check": cmd_check, "profile": cmd_profile,
     }
     try:
         data = handlers[args.verb](image, cli_path, args)

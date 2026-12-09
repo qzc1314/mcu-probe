@@ -71,12 +71,28 @@ python probe.py where -p D:\my-project
 Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序已经死在死循环里，
 出事时的 PC 和 LR 还在栈上——这就是不用断点也能还原现场的原因。
 
+## 不只是「不用开 Keil」
+
+省一步不是价值。真正不一样的是：Keil 的调试是**给人点的**，这个工具是**给人调的**。
+
+| 它做的事 | Keil 里要怎么做 |
+|---|---|
+| `check`：烧完一条命令判死活（PASS/FAIL + 在哪 + 堆/占用） | 烧完自己盯着看现象，或者手动 halt 看在哪 |
+| `profile`：采样几秒，回答「CPU 时间花在哪个函数」 | 有性能分析器，但要配置、要人看结果 |
+| `why`：崩了直接给故障地址、从哪个函数跳过去、硬件原因 | 停在 HardFault_Handler，自己从栈里刨 R14/PC |
+| `snap` + `diff`：两次内存快照对比，指出哪个变量变了 | 没有这个动作，只能一个个变量盯着看 |
+
+因为它们都是**命令**，所以能串起来：烧录 → 等 → 判定 → 崩了查现场 → 抓快照 → 再烧。
+人不用一直守着，agent 也能跑这个循环。
+
 ## 全部命令
 
 | 想干的事 | 命令 |
 |---|---|
 | 看看认到了什么工程、什么板子 | `python probe.py info -p 工程目录` |
 | 它现在跑到哪了 | `python probe.py where -p 工程目录` |
+| **烧完到底成没成（一句话）** | `python probe.py check --flash -p 工程目录` |
+| **CPU 时间花在哪个函数** | `python probe.py profile --seconds 10 -p 工程目录` |
 | 崩了的话，查为什么崩 | `python probe.py why -p 工程目录` |
 | Flash / RAM 用了多少 | `python probe.py size -p 工程目录` |
 | FreeRTOS 堆还剩多少、碎不碎 | `python probe.py heap -p 工程目录` |

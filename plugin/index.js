@@ -21,6 +21,7 @@ const TIMEOUT_MS = 90_000
 const ACTIONS = [
   'info', 'where', 'why', 'size', 'heap', 'peek', 'str', 'mem', 'sym',
   'snap', 'diff', 'watch', 'regs', 'volt', 'reset', 'flash', 'erase',
+  'check', 'profile',
 ]
 
 /* ---------- tool schema helpers (same shape the bundled plugins use) ---------- */
@@ -178,6 +179,15 @@ function buildArgv(args) {
       if (args.confirm !== true) throw new Error('erase 会擦掉整片芯片。确认要擦请传 confirm: true')
       argv.push('--yes')
       break
+    case 'check':
+      if (args.flash === true) argv.push('--flash')
+      if (typeof args.wait === 'number') argv.push('--wait', String(args.wait))
+      break
+    case 'profile':
+      if (typeof args.seconds === 'number') argv.push('--seconds', String(args.seconds))
+      if (Number.isInteger(args.interval)) argv.push('--interval', String(args.interval))
+      if (Number.isInteger(args.top)) argv.push('--top', String(args.top))
+      break
     default:
       break
   }
@@ -222,6 +232,12 @@ function summarize(action, data) {
       return `烧好了 ${data.file}`
     case 'erase':
       return '整片擦除完成'
+    case 'check':
+      return `${data.verdict} — ${data.where}` + (data.heap ? `；堆 ${data.heap.used}/${data.heap.total}` : '')
+    case 'profile':
+      return data.top.length
+        ? `CPU 热点：${data.top.slice(0, 3).map((r) => `${r.name} ${r.percent}%`).join('，')}`
+        : '采样期间没拿到样本'
     case 'info':
       return `${path.basename(data.map)}：${data.symbols} 个符号，RAM ${data.ram.size} 字节`
     default:
@@ -245,10 +261,12 @@ export function apply(ctx, config = {}) {
       + 'where = where the CPU is right now and whether it crashed; why = if it crashed, the faulting '
       + 'address, which function jumped there and the hardware fault reason; peek/str/mem = variable, '
       + 'string or raw memory values; heap = FreeRTOS heap usage and fragmentation; size = Flash/RAM '
-      + 'usage; watch = sample a variable over time (the user can only describe a symptom, so use this '
-      + 'to observe); snap/diff = capture RAM and compare two captures to see what changed; sym = search '
-      + 'the symbol table; volt = target voltage and chip; reset/flash/erase = reset, program the newest '
-      + '.hex, or mass erase. Needs a Keil project directory (it reads the .map) and an ST-LINK probe.',
+      + 'usage; check = flash and answer in one line whether the new build is alive (good after every '
+      + 'edit); profile = sample the PC for a few seconds and report where CPU time goes; watch = sample '
+      + 'a variable over time (the user can only describe a symptom, so use this to observe); snap/diff = '
+      + 'capture RAM and compare two captures to see what changed; sym = search the symbol table; '
+      + 'volt = target voltage and chip; reset/flash/erase = reset, program the newest .hex, or mass '
+      + 'erase. Needs a Keil project directory (it reads the .map) and an ST-LINK probe.',
     parameters: {
       action: {
         type: 'string',
@@ -291,6 +309,22 @@ export function apply(ctx, config = {}) {
       confirm: {
         type: 'boolean',
         description: 'For erase only: mass erase wipes the chip, so it must be true.',
+      },
+      flash: {
+        type: 'boolean',
+        description: 'For check: program the newest .hex before judging.',
+      },
+      wait: {
+        type: 'number',
+        description: 'For check: seconds to wait after flashing before judging. Default 3.',
+      },
+      seconds: {
+        type: 'number',
+        description: 'For profile: how many seconds to sample. Default 10.',
+      },
+      top: {
+        type: 'integer',
+        description: 'For profile: how many hot functions to report. Default 8.',
       },
     },
     output: { schema: LOOSE_OUTPUT, render: (_args, value) => renderText(value) },
