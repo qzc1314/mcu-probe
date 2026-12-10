@@ -169,11 +169,24 @@ Cortex-M 在进异常时会把 R0-R3/R12/LR/PC/xPSR 压栈，所以哪怕程序�
 
 ## 装成 DSH 插件
 
-装完之后 agent 可以直接调 `mcu_probe` 工具，不用记命令：
+装完之后 agent 可以直接调 `mcu_probe` 工具，不用记命令。
+
+**直接从 GitHub 装**（不用发 npm，实测可用）：
+
+```bash
+dsh plugin add "github:qzc1314/mcu-probe#main&path:/plugin"
+```
+
+`&path:/plugin` 别漏——插件在仓库的 `plugin/` 子目录里，不是仓库根。
+
+**本地开发**时也可以让 DSH 直接指向目录：
 
 ```
 plugin_manager install_bundle  target = <本仓库目录>\plugin
 ```
 
+装完重启 DSH，插件才加载。
+
 插件里只有转发逻辑（拼参数、起 `python probe.py`、把 JSON 变成一句话摘要），
 真正的活全在 `probe.py`。所以 DSH 升级最多影响那个转发文件，工具本体不受影响。
+
