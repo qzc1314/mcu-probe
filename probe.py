@@ -66,10 +66,15 @@ class ProbeError(Exception):
 def load_local_config() -> dict:
     """本机私有配置 probe.local.json，不进仓库。
 
-    放在脚本所在目录或当前目录，内容例如：
-        { "cli": "D:\\tools\\stlink\\ST-LINK Utility\\ST-LINK_CLI.exe" }
+    按顺序找：脚本所在目录 → 当前目录 → 用户目录（~/.dsh/probe.local.json）。
+    真做成插件装进 node_modules 以后，改脚本目录里的文件不靠谱（升级会丢），
+    所以用户目录那一份才是长期可用的位置。
+
+    内容例如：
+        { "cli": "D:\\tools\\stlink\\ST-LINK Utility\\ST-LINK_CLI.exe",
+          "uv4": "D:\\Keil_v5\\UV4\\UV4.exe" }
     """
-    for base in (Path(__file__).resolve().parent, Path.cwd()):
+    for base in (Path(__file__).resolve().parent, Path.cwd(), Path.home() / ".dsh"):
         candidate = base / "probe.local.json"
         if candidate.is_file():
             try:

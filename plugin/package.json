@@ -1,9 +1,31 @@
 {
   "name": "dsh-mcu-probe",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
   "description": "Read and drive a real STM32 board over ST-LINK without opening Keil: where the CPU is, why it crashed, what a variable holds, how much heap is left, and flashing.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "stm32",
+    "stlink",
+    "freertos",
+    "embedded",
+    "debugging",
+    "mcu"
+  ],
+  "homepage": "https://github.com/qzc1314/mcu-probe#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qzc1314/mcu-probe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/qzc1314/mcu-probe/issues"
+  },
+  "os": [
+    "win32"
+  ],
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
@@ -14,7 +36,8 @@
     "probe.py",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

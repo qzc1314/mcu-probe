@@ -6,17 +6,28 @@
 
 ## 三分钟开始
 
-前提三样：
+前提四样：
 
-- Keil 能编译（本工具读它生成的 `.map`）
-- ST-LINK 能烧录，装过 ST-LINK Utility（本工具用它自带的 `ST-LINK_CLI.exe`）
+- **Windows**（依赖 ST-LINK Utility 的命令行工具）
+- **Keil** 能编译（本工具读它生成的 `.map` 和 `.axf`）
+- **ST-LINK Utility** 已安装（本工具用它自带的 `ST-LINK_CLI.exe`）
 - 板子接着
 
-`ST-LINK_CLI.exe` 装在默认位置会自动找到。装在别处的话，三种方式任选：命令行 `--cli 路径`、环境变量 `STLINK_CLI`、或者在本目录放一个 `probe.local.json`：
+两个外部程序装在默认位置会自动找到。装在别处的话，任选一种方式告诉它：
+
+1. 命令行 `--cli 路径` / `--uv4 路径`
+2. 环境变量 `STLINK_CLI` / `UV4`
+3. 写一个 `probe.local.json`，放在**当前目录**或 **`~/.dsh/`** 下：
 
 ```json
-{ "cli": "D:\\tools\\stlink\\ST-LINK Utility\\ST-LINK_CLI.exe" }
+{
+  "cli": "D:\\tools\\stlink\\ST-LINK Utility\\ST-LINK_CLI.exe",
+  "uv4": "D:\\Keil_v5\\UV4\\UV4.exe"
+}
 ```
+
+> 真装成插件（在 `node_modules` 里）以后，别改包内的文件——升级会丢。用 `~/.dsh/probe.local.json`。
+
 
 然后：
 
